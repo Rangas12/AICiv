@@ -35,11 +35,15 @@ class World:
         return 0 <= col < self.cols and 0 <= row < self.rows
 
     def is_blocked(self, col: int, row: int, exclude_uid: int | None = None) -> bool:
-        """Клетка занята «твёрдой» сущностью (block_move), кроме исключённой."""
+        """Клетка занята «плотной» сущностью (dense), кроме исключённой.
+
+        По умолчанию мобы могут входить на тайл с любым объектом; блокирует
+        только компонент dense (например, у дерева).
+        """
         for ent in self.entities_at(col, row):
             if ent.uid == exclude_uid:
                 continue
-            if ent.has("block_move"):
+            if ent.has("dense"):
                 return True
         return False
 
