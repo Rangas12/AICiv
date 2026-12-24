@@ -40,6 +40,11 @@ class Game:
 
         # выбор и possession
         self.selected_tile: tuple[int, int] | None = None
+        # цель спавна из меню (по умолчанию — выделенный тайл)
+        self._spawn_target_tile: tuple[int, int] | None = None
+        # перетаскивание камеры средней кнопкой мыши
+        self._drag_active = False
+        self._drag_last_px: tuple[int, int] | None = None
         self.possessed_uid: int | None = None
         self.attack_mode = False          # режим выбора цели для одержимого
         self._pending_move: MoveIntent | None = None
@@ -131,6 +136,16 @@ class Game:
             self.camera_col += dx / norm * speed_tiles * dt
             self.camera_row += dy / norm * speed_tiles * dt
             self._clamp_camera()
+
+    def _drag_camera(self, rel: tuple[int, int]) -> None:
+        """Смещение камеры перетаскиванием (зажатое колёсико мыши).
+
+        Двигаем карту за курсором: смещение в пикселях переводится в клетки.
+        """
+        ts = self.tile_size
+        self.camera_col -= rel[0] / ts
+        self.camera_row -= rel[1] / ts
+        self._clamp_camera()
 
     def _def_by_id(self, category: str, def_id: str):
         for edef in self.registry.get(category, []):
@@ -338,6 +353,30 @@ class Game:
                     self._refresh_panel()
                     continue
 
+                # перетаскивание камеры зажатой средней кнопкой (колёсико)
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 2:
+                    self._drag_active = True
+                    self._drag_last_px = event.pos
+                    continue
+                if event.type == pygame.MOUSEBUTTONUP and event.button == 2:
+                    self._drag_active = False
+                    self._drag_last_px = None
+                    continue
+                if self._drag_active:
+                    if event.type == pygame.MOUSEMOTION:
+                        # смещение в пикселях (учитывает «телепорт» курсора
+                        # при упоре в границу окна)
+                        last = self._drag_last_px or event.pos
+                        self._drag_camera((event.pos[0] - last[0],
+                                           event.pos[1] - last[1]))
+                        self._drag_last_px = event.pos
+                        continue
+                    if event.type == pygame.MOUSEBUTTONDOWN and \
+                            event.button in (4, 5):
+                        pass  # зум во время перетаскивания всё равно полезен
+                    elif event.type not in (pygame.KEYDOWN, pygame.KEYUP):
+                        continue  # во время драга игнорируем клики по карте
+
                 # колесо мыши: приближение/отдаление к точке под курсором.
                 # Обрабатываем до spawn-меню, чтобы зум работал и над картой,
                 # и над панелью сундуков (скролл списка слотов сохранён).
@@ -385,6 +424,8 @@ class Game:
                     tile = self._screen_to_tile(event.pos, sw, sh)
                     if tile is not None:
                         self._on_map_click(tile)
+                        # клик по карте обновляет цель спавна из меню
+                        self._spawn_target_tile = tile
 
             # плавное движение камеры (удержание WASD/стрелок, край экрана)
             if self._pressed_keys:
@@ -409,16 +450,27 @@ class Game:
         pygame.quit()
 
     def _spawn_from_menu(self, edef) -> None:
-        """Спавн выбранной сущности: в клетку одержимого, иначе в центр камеры."""
-        if self.possessed_uid is not None:
+        """Спавн выбранной сущности в выделенный тайл.
+
+        Приоритет: явно заданная цель спавна -> выделенный мышью тайл;
+        если ничего не выделено — клетка одержимого, иначе центр камеры.
+        """
+        col = row = None
+        target = self._spawn_target_tile or self.selected_tile
+        if target is not None and self.world.is_in_bounds(*target):
+            col, row = target
+        elif self.possessed_uid is not None:
             ent = self.world.find_entity(self.possessed_uid)
             if ent is not None:
                 col, row = ent.col, ent.row
-            else:
-                col, row = int(self.camera_col) + 5, int(self.camera_row) + 3
-        else:
-            col = min(self.cfg.map_cols - 1, int(self.camera_col) + 5)
-            row = min(self.cfg.map_rows - 1, int(self.camera_row) + 3)
+        if col is None:
+            # резервный вариант: видимый центр области карты
+            sw, sh = (self.cfg.window_width, self.cfg.window_height)
+            wx, wy, ww, wh = self._world_rect(sw, sh)
+            col = int((wx + ww // 2) / self.tile_size + self.camera_col)
+            row = int((wy + wh // 2) / self.tile_size + self.camera_row)
+            col = max(0, min(self.cfg.map_cols - 1, col))
+            row = max(0, min(self.cfg.map_rows - 1, row))
         self.spawn_def(edef, col, row)
 
     def game_ref(self):
