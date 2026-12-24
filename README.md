@@ -60,3 +60,5 @@ config.txt            # автогенерируемый конфиг (цвет�
 aggro, wander, controllable, block_move, ...), а UPPERCASE-константы внутри
 файлов - статами (HP_MAX, damage, INITIATIVE, HUNGER_MAX, STARVATION_DAMAGE,
 DISPLAY_NAME).
+
+<!-- touch: trigger GitHub publish -->
