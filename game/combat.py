@@ -8,11 +8,15 @@ class CombatPolicy:
 
 
 class FlatDamagePolicy(CombatPolicy):
-    """MVP: фиксированный урон из стата 'damage' (по умолчанию 5)."""
+    """MVP: фиксированный урон из стата атакующего.
+
+    Реестр сущностей складывает UPPERCASE-константы в stats как есть,
+    поэтому поддерживаем и 'damage', и 'DAMAGE' (по умолчанию 5).
+    """
     def resolve(self, attacker, target, world):
-        dmg = attacker.stats.get("damage", 5)
+        dmg = attacker.stats.get("damage", attacker.stats.get("DAMAGE", 5))
         return [DamageEffect(
             target_uid=target.uid,
-            amount=dmg,
+            amount=int(dmg),
             source_uid=attacker.uid,
         )]
