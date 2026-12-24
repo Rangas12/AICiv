@@ -1,0 +1,13 @@
+# Профиль: локальная модель через Ollama (без ключа)
+name = Local Llama (Ollama)
+provider = ollama
+base_url = http://localhost:11434
+api_key =
+model = llama3.1:8b
+reasoning = false
+temperature = 1.0
+max_tokens = 512
+system_prompt = |
+    Ты — человек в простой клеточной симуляции. Выбирай одно действие из:
+    move N/S/E/W/NE/NW/SE/SW, wait, eat, attack <цель>. Отвечай одной строкой
+    вида ACTION: move N.

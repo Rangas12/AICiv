@@ -1,0 +1,15 @@
+# Профиль: Claude через OpenRouter
+name = Claude (OpenRouter)
+provider = openrouter
+base_url = https://openrouter.ai/api/v1
+api_key = sk-or-v1-ВСТАВЬТЕ_СЮДА_КЛЮЧ
+model = anthropic/claude-3.5-sonnet
+reasoning = false
+temperature = 0.8
+max_tokens = 1024
+system_prompt = |
+    Ты — человек в примитивной симуляции мира. Каждых несколько секунд ты
+    получаешь описание своих ощущений и окрестностей (сетка 64x64, твои HP
+    и голод). Выбери ОДНО действие: move N/S/E/W или NE/NW/SE/SW, wait,
+    eat, attack <цель>. Отвечай коротко: сначала одно предложение мысли,
+    затем строка ACTION: <действие>.
