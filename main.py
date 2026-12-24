@@ -32,6 +32,12 @@ class Game:
         self.camera_col = 0.0
         self.camera_row = 0.0
 
+        # зум: масштаб клетки относительно базового tile_size из конфига
+        self.base_tile_size = max(8, int(self.cfg.tile_size))
+        self.zoom = 1.0
+        self._pressed_keys: set[int] = set()
+        self._pygame_mod = None   # ссылка на pygame для опроса зажатых клавиш
+
         # выбор и possession
         self.selected_tile: tuple[int, int] | None = None
         self.possessed_uid: int | None = None
@@ -49,7 +55,82 @@ class Game:
     # ------------------------------------------------------------------ utils
     @property
     def tile_size(self) -> int:
-        return self.cfg.tile_size
+        """Текущий размер клетки на экране с учётом зума."""
+        return max(8, int(round(self.base_tile_size * self.zoom)))
+
+    ZOOM_MIN = 0.25
+    ZOOM_MAX = 3.0
+
+    def _clamp_camera(self) -> None:
+        max_col = max(0.0, float(self.cfg.map_cols) - 1)
+        max_row = max(0.0, float(self.cfg.map_rows) - 1)
+        self.camera_col = max(0.0, min(max_col, self.camera_col))
+        self.camera_row = max(0.0, min(max_row, self.camera_row))
+
+    def _zoom_at(self, px: float, py: float, factor: float,
+                 screen_w: int, screen_h: int) -> None:
+        """Масштабирует карту так, чтобы точка под курсором осталась на месте."""
+        ts_old = self.tile_size
+        new_zoom = max(self.ZOOM_MIN, min(self.ZOOM_MAX, self.zoom * factor))
+        if abs(new_zoom - self.zoom) < 1e-6:
+            return
+        wx, wy = self._world_rect(screen_w, screen_h)[:2]
+        # мировые координаты (в клетках) под курсором до зума
+        anchor_col = (px - wx) / ts_old + self.camera_col
+        anchor_row = (py - wy) / ts_old + self.camera_row
+        self.zoom = new_zoom
+        ts_new = self.tile_size
+        # сохраняем якорь на том же пикселе экрана
+        self.camera_col = anchor_col - (px - wx) / ts_new
+        self.camera_row = anchor_row - (py - wy) / ts_new
+        self._clamp_camera()
+
+    def _pan_camera(self, dt: float,
+                    screen_w: int, screen_h: int) -> None:
+        """Плавное движение камеры: удержание WASD/стрелок + край экрана.
+
+        Опирается на self._pressed_keys (из событий KEYDOWN/KEYUP), а не на
+        pygame.key.get_pressed(): в SDL2 зажатые клавиши не попадают в очередь
+        событий без активации окна (SDL_PumpEvents), поэтому get_pressed()
+        может возвращать ложь, даже когда клавиша реально удерживается.
+        """
+        pygame = self._pygame_mod
+        if pygame is None:
+            return
+        pressed = self._pressed_keys
+        # клеток в секунду: экранный темп постоянный, при зуме быстрее
+        speed_tiles = 12.0 / max(0.25, self.zoom)
+        dx = dy = 0.0
+        if pygame.K_LEFT in pressed or pygame.K_a in pressed:
+            dx -= 1
+        if pygame.K_RIGHT in pressed or pygame.K_d in pressed:
+            dx += 1
+        if pygame.K_UP in pressed or pygame.K_w in pressed:
+            dy -= 1
+        if pygame.K_DOWN in pressed or pygame.K_s in pressed:
+            dy += 1
+        # панорамирование краем области карты (только мышью)
+        mx, my = pygame.mouse.get_pos()
+        wx, wy, ww, wh = self._world_rect(screen_w, screen_h)
+        edge = 14
+        in_x = wx <= mx < wx + ww
+        in_y = wy <= my < wy + wh
+        if dx == 0.0 and in_y:
+            # левый край толкаем только если есть куда (иначе камера «залипает»)
+            if wx + ww - edge <= mx < wx + ww:
+                dx += 1
+            elif wx <= mx < wx + edge and self.camera_col > 0:
+                dx -= 1
+        if dy == 0.0 and in_x:
+            if wy + wh - edge <= my < wy + wh:
+                dy += 1
+            elif wy <= my < wy + edge and self.camera_row > 0:
+                dy -= 1
+        if dx or dy:
+            norm = (dx * dx + dy * dy) ** 0.5
+            self.camera_col += dx / norm * speed_tiles * dt
+            self.camera_row += dy / norm * speed_tiles * dt
+            self._clamp_camera()
 
     def _def_by_id(self, category: str, def_id: str):
         for edef in self.registry.get(category, []):
@@ -198,6 +279,11 @@ class Game:
         """Мини-лог последних событий тика поверх карты слева сверху."""
         wx, wy = self._world_rect(*screen.get_size())[:2]
         y = wy + 70
+        # индикатор масштаба камеры
+        if abs(self.zoom - 1.0) > 1e-3:
+            zoom_txt = self.font.render(f"zoom x{self.zoom:.2f}", True,
+                                        (180, 200, 220))
+            screen.blit(zoom_txt, (wx + 6, wy + 46))
         for line in self.last_events[-8:]:
             surf = self.font.render(line.strip(), True, (230, 230, 200))
             bg = pygame.Rect(surf.get_rect(topleft=(wx + 6, y)))
@@ -216,6 +302,7 @@ class Game:
             sys.exit(1)
 
         pygame.init()
+        self._pygame_mod = pygame
         screen = pygame.display.set_mode(
             (self.cfg.window_width, self.cfg.window_height))
         pygame.display.set_caption("AICiv MVP")
@@ -250,6 +337,20 @@ class Game:
                 if self.inspect_panel.handle_event(event):
                     self._refresh_panel()
                     continue
+
+                # колесо мыши: приближение/отдаление к точке под курсором.
+                # Обрабатываем до spawn-меню, чтобы зум работал и над картой,
+                # и над панелью сундуков (скролл списка слотов сохранён).
+                if event.type == pygame.MOUSEBUTTONDOWN and \
+                        event.button in (4, 5):
+                    sw_now, sh_now = screen.get_size()
+                    factor = 1.12 if event.button == 4 else 1 / 1.12
+                    self._zoom_at(event.pos[0], event.pos[1], factor,
+                                  sw_now, sh_now)
+                    if self.spawn_menu.contains_point(event.pos):
+                        self.spawn_menu.handle_event(event)
+                    continue
+
                 if event.type in (pygame.MOUSEBUTTONDOWN,
                                   pygame.MOUSEMOTION) \
                         and self.spawn_menu.contains_point(event.pos):
@@ -262,24 +363,32 @@ class Game:
                             self._exit_body()
                         else:
                             running = False
-                    elif event.key in (pygame.K_LEFT, pygame.K_a):
-                        self.camera_col = max(0, self.camera_col - 1)
-                    elif event.key in (pygame.K_RIGHT, pygame.K_d):
-                        self.camera_col = min(
-                            max(0, self.cfg.map_cols - 1), self.camera_col + 1)
-                    elif event.key in (pygame.K_UP, pygame.K_w):
-                        self.camera_row = max(0, self.camera_row - 1)
-                    elif event.key in (pygame.K_DOWN, pygame.K_s):
-                        self.camera_row = min(
-                            max(0, self.cfg.map_rows - 1), self.camera_row + 1)
+                    elif event.key in (pygame.K_LEFT, pygame.K_a,
+                                       pygame.K_RIGHT, pygame.K_d,
+                                       pygame.K_UP, pygame.K_w,
+                                       pygame.K_DOWN, pygame.K_s):
+                        self._pressed_keys.add(event.key)
                     elif event.key == pygame.K_SPACE:
                         self._tick()
+                    elif event.key in (pygame.K_EQUALS, pygame.K_PLUS):
+                        self._zoom_at(sw // 2, sh // 2, 1.15, sw, sh)
+                    elif event.key == pygame.K_MINUS:
+                        self._zoom_at(sw // 2, sh // 2, 1 / 1.15, sw, sh)
+                    elif event.key == pygame.K_0:
+                        self.zoom = 1.0
+                        self._clamp_camera()
 
-                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                elif event.type == pygame.KEYUP:
+                    self._pressed_keys.discard(event.key)
+
+                elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     tile = self._screen_to_tile(event.pos, sw, sh)
                     if tile is not None:
                         self._on_map_click(tile)
 
+            # плавное движение камеры (удержание WASD/стрелок, край экрана)
+            if self._pressed_keys:
+                self._pan_camera(dt, sw, sh)
             # авто-режим
             if self.top_bar.mode == "auto":
                 acc += dt
