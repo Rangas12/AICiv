@@ -1,0 +1,1 @@
+HUNGER_MAX = 120

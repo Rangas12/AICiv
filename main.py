@@ -1,0 +1,387 @@
+"""AICiv — точка входа.
+
+Запуск:  python main.py
+Без монитора (для проверки симуляции):  HEADLESS=1 python main.py --ticks 50
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from game.game_config import load_config          # noqa: E402
+from game.world import World                      # noqa: E402
+from game.entities.instance import EntityInstance # noqa: E402
+from game.entities.registry import scan_entities  # noqa: E402
+from game.intents.basic import AttackIntent, IdleIntent, MoveIntent  # noqa: E402
+
+
+class Game:
+    """Главный класс: окно, камера, ввод,Possession-режим, вызов UI."""
+
+    def __init__(self, cfg=None, entities_dir: Path | None = None):
+        self.cfg = cfg or load_config()
+        data_dir = entities_dir or ROOT / "entities_data"
+        self.registry: dict = scan_entities(data_dir)
+
+        self.world = World(self.cfg)
+        self.camera_col = 0.0
+        self.camera_row = 0.0
+
+        # выбор и possession
+        self.selected_tile: tuple[int, int] | None = None
+        self.possessed_uid: int | None = None
+        self.attack_mode = False          # режим выбора цели для одержимого
+        self._pending_move: MoveIntent | None = None
+        self.last_events: list[str] = []
+
+        self.clock = None
+        self.font = None
+        self.title_font = None
+        self.top_bar = None
+        self.spawn_menu = None
+        self.inspect_panel = None
+
+    # ------------------------------------------------------------------ utils
+    @property
+    def tile_size(self) -> int:
+        return self.cfg.tile_size
+
+    def _def_by_id(self, category: str, def_id: str):
+        for edef in self.registry.get(category, []):
+            if edef.id == def_id:
+                return edef
+        return None
+
+    def spawn_def(self, edef, col: int, row: int) -> EntityInstance | None:
+        if not self.world.is_in_bounds(col, row):
+            return None
+        inst = EntityInstance.from_def(edef, col, row)
+        self.world.spawn(inst)
+        return inst
+
+    # -------------------------------------------------------- possession API
+    # (используется ui.inspect_panel.InspectPanel._on_button)
+
+    def _enter_body(self, uid: int) -> None:
+        ent = self.world.find_entity(uid)
+        if ent is None or not ent.alive or not ent.has("controllable"):
+            return
+        self.possessed_uid = uid
+        self.attack_mode = False
+        self._pending_move = None
+
+    def _exit_body(self) -> None:
+        self.possessed_uid = None
+        self.attack_mode = False
+        self._pending_move = None
+
+    def _start_attack_mode(self) -> None:
+        self.attack_mode = not self.attack_mode
+
+    def _player_wait(self) -> None:
+        """Одержимый ждёт: немедленный тик с override IdleIntent."""
+        if self.possessed_uid is None:
+            return
+        ent = self.world.find_entity(self.possessed_uid)
+        if ent is None:
+            self._exit_body()
+            return
+        intent = IdleIntent(ent.uid, ent.initiative + 10_000)
+        self._tick(override_intent=intent, override_uid=ent.uid)
+
+    def _player_attack(self, target_uid: int) -> None:
+        """Клик «Атаковать» в панельке: немедленный тик с AttackIntent."""
+        if self.possessed_uid is None:
+            return
+        actor = self.world.find_entity(self.possessed_uid)
+        if actor is None:
+            self._exit_body()
+            return
+        intent = AttackIntent(actor.uid, actor.initiative + 10_000, target_uid)
+        self.attack_mode = False
+        self._tick(override_intent=intent, override_uid=actor.uid)
+
+    def _player_move(self, to_col: int, to_row: int) -> None:
+        actor = self.world.find_entity(self.possessed_uid) \
+            if self.possessed_uid is not None else None
+        if actor is None:
+            return
+        intent = MoveIntent(actor.uid, actor.initiative + 10_000, to_col, to_row)
+        self._tick(override_intent=intent, override_uid=actor.uid)
+
+    # ------------------------------------------------------------------- tick
+    def _tick(self, override_intent=None, override_uid=None) -> None:
+        self.last_events = self.world.tick(
+            override_intent=override_intent, override_uid=override_uid)
+        for line in self.last_events:
+            print(line)
+        if self.possessed_uid is not None:
+            ent = self.world.find_entity(self.possessed_uid)
+            if ent is None or not ent.alive:
+                self._exit_body()
+
+    # ---------------------------------------------------------------- render
+    def _world_rect(self, screen_w: int, screen_h: int):
+        """Область карты: минус правая панель и нижнее меню спавна."""
+        from game.ui.spawn_menu import PANEL_HEIGHT
+        panel_w = self.inspect_panel.width if self.inspect_panel else \
+            self.cfg.inspect_panel_width
+        return 0, 0, max(1, screen_w - panel_w), \
+            max(1, screen_h - PANEL_HEIGHT)
+
+    def _screen_to_tile(self, pos, screen_w, screen_h):
+        wx, wy, ww, wh = self._world_rect(screen_w, screen_h)
+        if not (wx <= pos[0] < wx + ww and wy <= pos[1] < wy + wh):
+            return None
+        col = int((pos[0] - wx) / self.tile_size + self.camera_col)
+        row = int((pos[1] - wy) / self.tile_size + self.camera_row)
+        if self.world.is_in_bounds(col, row):
+            return col, row
+        return None
+
+    def _draw_map(self, screen, pygame) -> None:
+        wx, wy, ww, wh = self._world_rect(*screen.get_size())
+        ts = self.tile_size
+        visible_cols = ww // ts + 2
+        visible_rows = wh // ts + 2
+        c0 = int(self.camera_col)
+        r0 = int(self.camera_row)
+
+        for dc in range(visible_cols):
+            for dr in range(visible_rows):
+                col, row = c0 + dc, r0 + dr
+                if not self.world.is_in_bounds(col, row):
+                    continue
+                x = wx + int((col - self.camera_col) * ts)
+                y = wy + int((row - self.camera_row) * ts)
+                color = (self.cfg.tile_color_a if (col + row) % 2
+                         else self.cfg.tile_color_b)
+                pygame.draw.rect(screen, color, (x, y, ts, ts))
+                pygame.draw.rect(screen, self.cfg.grid_color,
+                                 (x, y, ts, ts), 1)
+
+                if self.selected_tile == (col, row):
+                    pygame.draw.rect(screen, self.cfg.selected_outline_color,
+                                     (x, y, ts, ts),
+                                     self.cfg.selected_outline_width)
+
+                for ent in self.world.entities_at(col, row):
+                    cat_color = self.cfg.category_colors.get(
+                        ent.category, (150, 150, 150))
+                    pad = 8
+                    body = pygame.Rect(x + pad, y + pad,
+                                       ts - pad * 2, ts - pad * 2)
+                    pygame.draw.rect(screen, cat_color, body,
+                                     border_radius=6)
+                    if ent.uid == self.possessed_uid:
+                        pygame.draw.rect(screen, (255, 255, 255), body, 2,
+                                         border_radius=6)
+                    # hp-bar над существом
+                    if ent.max_hp > 0 and ent.hp < ent.max_hp:
+                        frac = ent.hp / ent.max_hp
+                        bar = pygame.Rect(body.left, y + 3, body.width, 4)
+                        pygame.draw.rect(screen, (40, 0, 0), bar)
+                        pygame.draw.rect(screen, (200, 60, 60),
+                                         (bar.x, bar.y,
+                                          int(bar.width * frac), bar.height))
+                    label = self.font.render(ent.def_id[:3], True,
+                                             (15, 15, 15))
+                    screen.blit(label, (body.centerx - label.get_width() // 2,
+                                        body.centery - label.get_height() // 2))
+
+    def _draw_log(self, screen, pygame) -> None:
+        """Мини-лог последних событий тика поверх карты слева сверху."""
+        wx, wy = self._world_rect(*screen.get_size())[:2]
+        y = wy + 70
+        for line in self.last_events[-8:]:
+            surf = self.font.render(line.strip(), True, (230, 230, 200))
+            bg = pygame.Rect(surf.get_rect(topleft=(wx + 6, y)))
+            bg.inflate_ip(8, 4)
+            s = pygame.Surface(bg.size, pygame.SRCALPHA)
+            s.fill((0, 0, 0, 140))
+            screen.blit(s, bg.topleft)
+            screen.blit(surf, (bg.x + 4, bg.y + 2))
+            y += surf.get_height() + 2
+
+    # ------------------------------------------------------------ pygame run
+    def run_pygame(self) -> None:
+        from game.ui import pygame_shim as pygame
+        if not pygame.HAS_PYGAME:
+            print("pygame не установлен: pip install -r requirements.txt")
+            sys.exit(1)
+
+        pygame.init()
+        screen = pygame.display.set_mode(
+            (self.cfg.window_width, self.cfg.window_height))
+        pygame.display.set_caption("AICiv MVP")
+        self.clock = pygame.time.Clock()
+        self.font = pygame.font.SysFont("consolas", 14)
+        self.title_font = pygame.font.SysFont("consolas", 18, bold=True)
+
+        from game.ui.top_bar import TopBar
+        from game.ui.spawn_menu import SpawnMenu
+        from game.ui.inspect_panel import InspectPanel
+        self.top_bar = TopBar(self.font)
+        self.spawn_menu = SpawnMenu(self.registry, self.font, self.cfg,
+                                    on_spawn=self._spawn_from_menu)
+        self.inspect_panel = InspectPanel(self.cfg, self.font, self.game_ref())
+
+        acc = 0.0
+        running = True
+        while running:
+            dt = self.clock.tick(self.cfg.fps) / 1000.0
+            sw, sh = screen.get_size()
+            self.top_bar.layout(sw, sh)
+            self.inspect_panel.layout(sw, sh)
+            self.spawn_menu.layout(sw, sh, right_inset=self.inspect_panel.width)
+
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT:
+                    running = False
+                    continue
+
+                if self.top_bar.handle_event(event):
+                    continue
+                if self.inspect_panel.handle_event(event):
+                    self._refresh_panel()
+                    continue
+                if self.spawn_menu.contains_point(event.pos) \
+                        and event.type in (pygame.MOUSEBUTTONDOWN,
+                                           pygame.MOUSEMOTION):
+                    self.spawn_menu.handle_event(event)
+                    continue
+
+                if event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_ESCAPE:
+                        if self.possessed_uid is not None:
+                            self._exit_body()
+                        else:
+                            running = False
+                    elif event.key in (pygame.K_LEFT, pygame.K_a):
+                        self.camera_col = max(0, self.camera_col - 1)
+                    elif event.key in (pygame.K_RIGHT, pygame.K_d):
+                        self.camera_col = min(
+                            max(0, self.cfg.map_cols - 1), self.camera_col + 1)
+                    elif event.key in (pygame.K_UP, pygame.K_w):
+                        self.camera_row = max(0, self.camera_row - 1)
+                    elif event.key in (pygame.K_DOWN, pygame.K_s):
+                        self.camera_row = min(
+                            max(0, self.cfg.map_rows - 1), self.camera_row + 1)
+                    elif event.key == pygame.K_SPACE:
+                        self._tick()
+
+                if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                    tile = self._screen_to_tile(event.pos, sw, sh)
+                    if tile is not None:
+                        self._on_map_click(tile)
+
+            # авто-режим
+            if self.top_bar.mode == "auto":
+                acc += dt
+                if acc >= self.top_bar.interval:
+                    acc = 0.0
+                    self._tick()
+
+            screen.fill(self.cfg.bg_color)
+            self._draw_map(screen, pygame)
+            self._draw_log(screen, pygame)
+            self.top_bar.draw(screen, self.cfg)
+            self.spawn_menu.draw(screen)
+            self.inspect_panel.draw(screen)
+            pygame.display.flip()
+
+            self._refresh_panel()
+
+        pygame.quit()
+
+    def _spawn_from_menu(self, edef) -> None:
+        """Спавн выбранной сущности: в клетку одержимого, иначе в центр камеры."""
+        if self.possessed_uid is not None:
+            ent = self.world.find_entity(self.possessed_uid)
+            if ent is not None:
+                col, row = ent.col, ent.row
+            else:
+                col, row = int(self.camera_col) + 5, int(self.camera_row) + 3
+        else:
+            col = min(self.cfg.map_cols - 1, int(self.camera_col) + 5)
+            row = min(self.cfg.map_rows - 1, int(self.camera_row) + 3)
+        self.spawn_def(edef, col, row)
+
+    def game_ref(self):
+        """inspect_panel ожидает объект с миром и possession-методами."""
+        return self
+
+    def _on_map_click(self, tile: tuple[int, int]) -> None:
+        self.selected_tile = tile
+        ents = self.world.entities_at(*tile)
+        self.inspect_panel.set_current(tile, list(ents))
+
+        # вселённый игрок двигается кликом по карте
+        if self.possessed_uid is not None and not self.attack_mode:
+            possessed = self.world.find_entity(self.possessed_uid)
+            if possessed is not None and tile != (possessed.col, possessed.row):
+                dx = abs(tile[0] - possessed.col)
+                dy = abs(tile[1] - possessed.row)
+                if max(dx, dy) == 1:
+                    self._player_move(*tile)
+
+    def _refresh_panel(self) -> None:
+        if self.inspect_panel is None:
+            return
+        if self.selected_tile is not None:
+            ents = self.world.entities_at(*self.selected_tile)
+            self.inspect_panel.set_current(self.selected_tile, list(ents))
+        else:
+            self.inspect_panel.set_current(None, [])
+
+    # ------------------------------------------------------------- headless
+    def run_headless(self, ticks: int = 20) -> None:
+        print(f"[headless] {len(self.registry)} категорий, "
+              f"{sum(len(v) for v in self.registry.values())} определений")
+        mobs = self.registry.get("mobs", [])
+        objs = self.registry.get("objects", [])
+        center = self.cfg.map_cols // 2, self.cfg.map_rows // 2
+        spawned = 0
+        if mobs:
+            self.spawn_def(mobs[0], center[0] - 1, center[1])
+            spawned += 1
+        if len(mobs) > 1:
+            self.spawn_def(mobs[1], center[0] + 1, center[1])
+            spawned += 1
+        if objs:
+            self.spawn_def(objs[0], center[0], center[1] + 2)
+            spawned += 1
+        print(f"[headless] spawned {spawned} entities at {center}")
+        for _ in range(ticks):
+            if not self.world.uid_to_entity:
+                print("[headless] world empty, stop early")
+                break
+            self._tick()
+        print(f"[headless] done after {self.world.tick_num - 1} ticks, "
+              f"{len(self.world.uid_to_entity)} entities alive")
+
+
+def main() -> None:
+    import argparse
+    import os
+    parser = argparse.ArgumentParser(description="AICiv MVP")
+    parser.add_argument("--ticks", type=int, default=0,
+                        help="headless-прогон N тиков без окна")
+    args = parser.parse_args()
+
+    cfg = load_config(ROOT / "config.txt")
+    game = Game(cfg)
+
+    if args.ticks > 0 or os.environ.get("HEADLESS") == "1":
+        game.run_headless(max(1, args.ticks or 20))
+    else:
+        game.run_pygame()
+
+
+if __name__ == "__main__":
+    main()

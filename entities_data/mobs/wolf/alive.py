@@ -1,0 +1,2 @@
+HP_MAX = 20
+HP_MAX = 20
