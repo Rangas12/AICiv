@@ -1,0 +1,15 @@
+# Профиль: Anthropic API с включённым extended thinking
+name = Claude Sonnet (thinking)
+provider = anthropic
+base_url = https://api.anthropic.com
+api_key = sk-ant-ВСТАВЬТЕ_СЮДА_КЛЮЧ
+model = claude-sonnet-4-5
+reasoning = true
+reasoning_effort = high
+reasoning_budget = 4096
+temperature = 0.7
+max_tokens = 8192
+system_prompt = |
+    Ты — разумный человек в симуляции. Сначала обдумай ситуацию (внутренне),
+    затем выбери одно действие: move <направление>, wait, eat, attack <цель>.
+    Стремись выжить: следи за голодом и опасными существами.

@@ -17,16 +17,21 @@ from game.game_config import load_config          # noqa: E402
 from game.world import World                      # noqa: E402
 from game.entities.instance import EntityInstance # noqa: E402
 from game.entities.registry import scan_entities  # noqa: E402
+from game.llm_profiles import ProfileCollection   # noqa: E402
 from game.intents.basic import AttackIntent, IdleIntent, MoveIntent  # noqa: E402
 
 
 class Game:
     """Главный класс: окно, камера, ввод,Possession-режим, вызов UI."""
 
-    def __init__(self, cfg=None, entities_dir: Path | None = None):
+    def __init__(self, cfg=None, entities_dir: Path | None = None,
+                 profiles_dir: Path | None = None):
         self.cfg = cfg or load_config()
         data_dir = entities_dir or ROOT / "entities_data"
         self.registry: dict = scan_entities(data_dir)
+        # профили ИИ для людей (LLM_profiles/ в корне проекта)
+        self.llm_profiles = ProfileCollection(
+            profiles_dir or ROOT / "LLM_profiles")
 
         self.world = World(self.cfg)
         self.camera_col = 0.0
@@ -157,6 +162,15 @@ class Game:
         if not self.world.is_in_bounds(col, row):
             return None
         inst = EntityInstance.from_def(edef, col, row)
+        # люди получают профиль ИИ, выбранный в меню спавна перед созданием
+        if "has_llm" in inst.components or getattr(edef, "id", "") == "human":
+            prof = self.llm_profiles.selected
+            if prof is not None:
+                inst.stats["llm"] = prof.as_dict()
+                inst.state["llm_profile"] = prof.name
+            else:
+                print("[llm_profiles] профиль не выбран — human заспавнен "
+                      "без LLM-настроек")
         self.world.spawn(inst)
         return inst
 
@@ -330,7 +344,8 @@ class Game:
         from game.ui.inspect_panel import InspectPanel
         self.top_bar = TopBar(self.font)
         self.spawn_menu = SpawnMenu(self.registry, self.font, self.cfg,
-                                    on_spawn=self._spawn_from_menu)
+                                    on_spawn=self._spawn_from_menu,
+                                    profiles=self.llm_profiles)
         self.inspect_panel = InspectPanel(self.cfg, self.font, self.game_ref())
 
         acc = 0.0
@@ -507,6 +522,9 @@ class Game:
         mobs = self.registry.get("mobs", [])
         objs = self.registry.get("objects", [])
         center = self.cfg.map_cols // 2, self.cfg.map_rows // 2
+        # в headless нет UI-выбора: берём первый профиль для людей
+        if self.llm_profiles.selected is None and len(self.llm_profiles):
+            self.llm_profiles.select(0)
         spawned = 0
         if mobs:
             self.spawn_def(mobs[0], center[0] - 1, center[1])
