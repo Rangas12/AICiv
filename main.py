@@ -250,9 +250,9 @@ class Game:
                 if self.inspect_panel.handle_event(event):
                     self._refresh_panel()
                     continue
-                if self.spawn_menu.contains_point(event.pos) \
-                        and event.type in (pygame.MOUSEBUTTONDOWN,
-                                           pygame.MOUSEMOTION):
+                if event.type in (pygame.MOUSEBUTTONDOWN,
+                                  pygame.MOUSEMOTION) \
+                        and self.spawn_menu.contains_point(event.pos):
                     self.spawn_menu.handle_event(event)
                     continue
 
